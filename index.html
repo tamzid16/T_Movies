@@ -1,0 +1,780 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#090d12">
+  <meta name="description" content="T Movies — cinematic collection.">
+  <title>T Movies</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/css/styles.css">
+</head>
+<body>
+  <div class="ambient" aria-hidden="true"></div>
+  <header class="topbar" id="topbar">
+    <a class="brand" href="#/" aria-label="T Movies home">
+      <span class="brand-poster" aria-hidden="true"><span class="brand-poster-glow"></span><span class="brand-poster-title">T</span></span>
+      <span class="brand-copy">T MOVIES</span>
+    </a>
+    <nav class="nav-links" id="desktopNav" aria-label="Main navigation">
+      <a href="#/" data-page="">Home</a>
+      <a href="#/wishlist" data-page="wishlist">My List</a>
+    </nav>
+    <div class="nav-actions">
+      <button class="icon-btn menu-toggle" id="menuToggle" aria-label="Toggle navigation">
+        <svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"></path></svg>
+      </button>
+    </div>
+  </header>
+  <nav class="mobile-nav" id="mobileNav" aria-label="Mobile navigation">
+    <a href="#/" data-page="">Home</a>
+    <a href="#/wishlist" data-page="wishlist">My List</a>
+  </nav>
+
+  <main id="main" aria-live="polite"><div class="boot-state">Loading titles…</div></main>
+
+  <footer>
+    <div class="content-wrap footer-inner">
+      <div>
+        <div class="footer-brand">T / MOVIES</div>
+        <div class="footer-copy"> </div>
+      </div>
+      <div class="footer-links">
+        <a href="#/">Home</a><a href="#/wishlist">My List</a>
+      </div>
+      <div class="footer-copy">© 2026 T MOVIES · OMEGA CINEMA</div>
+    </div>
+  </footer>
+
+  <section class="theater" id="theater" aria-label="Video player">
+    <div class="theater-title" id="theaterTitle">NOW PLAYING</div>
+    <button class="theater-close" id="theaterClose" aria-label="Close player">✕</button>
+    <div class="theater-frame"><iframe id="player" title="Google Drive video player" allow="autoplay; encrypted-media; fullscreen; picture-in-picture" allowfullscreen></iframe></div>
+  </section>
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    /*
+      DATA SOURCES RETAINED FROM THE UPLOADED T MOVIES PAGE:
+      - Google Apps Script endpoint returns Drive folders and video files.
+      - TMDB provides verified titles, artwork, ratings and descriptions.
+      - Google Drive preview is used for playback.
+      For GitHub Pages, keep this file public-facing. Restrict any API keys
+      in their provider dashboards where possible.
+    */
+    const DRIVE_API_URL = 'https://script.google.com/macros/s/AKfycbx106XOgQ0HGWsYm1dLzjMz7CIzNFMpBxxSy71yGc_LZP2_s2FbmQFSAaYun3jn1Cao/exec';
+    const TMDB_API_KEY = '0c41ce83090e2dee6ceb11530d57a9e3';
+    const W500 = 'https://image.tmdb.org/t/p/w500';
+    const ORIGINAL = 'https://image.tmdb.org/t/p/original';
+
+    const Store = {
+      get(key, fallback) { try { const value = localStorage.getItem(key); return value == null ? fallback : JSON.parse(value); } catch (_) { return fallback; } },
+      set(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch (_) {} }
+    };
+    let INDEX = Store.get('tm_index', []);
+    let HISTORY = Store.get('tm_history', []);
+    let FAVS = Store.get('tm_favs', []);
+    let tmdbCache = Store.get('tm_tmdb', {});
+    let artCache = Store.get('tm_art2', {});
+    let folderCache = Store.get('tm_fcache', {});
+    let CATS = Store.get('tm_cats', { movies: null, series: null, marvel: null });
+    let genreMap = Store.get('tm_genres', {});
+    let currentFolderId = null;
+    let currentStack = [];
+    let currentFolderInfo = null;
+    let epView = Store.get('tm_epview', 'grid');
+    let currentEps = [];
+    let activeModalItem = null;
+    let toastTimer = null;
+
+    const nat = (a, b) => String(a || '').localeCompare(String(b || ''), undefined, { numeric: true, sensitivity: 'base' });
+    const esc = value => String(value == null ? '' : value).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    const el = markup => { const template = document.createElement('template'); template.innerHTML = markup.trim(); return template.content.firstElementChild; };
+    const byId = id => INDEX.find(item => item.id === id);
+    const fmtRuntime = mins => { if (!mins) return ''; const h = Math.floor(mins / 60); return (h ? h + 'h ' : '') + (mins % 60) + 'm'; };
+    // UI labels preserve the original Drive name (serials, digits and punctuation included).
+    // TMDB matching continues to use item.clean / item.seriesQuery separately.
+    const displayDriveName = value => String(value || 'Untitled').replace(/\.[a-z0-9]{2,5}$/i, '');
+    const titleOf = item => displayDriveName(item && (item.name || item.display || item.clean));
+    const isFav = id => FAVS.some(item => item.id === id);
+
+    function saveAll() {
+      Store.set('tm_index', INDEX); Store.set('tm_history', HISTORY); Store.set('tm_favs', FAVS);
+      Store.set('tm_tmdb', tmdbCache); Store.set('tm_art2', artCache); Store.set('tm_fcache', folderCache);
+      Store.set('tm_cats', CATS); Store.set('tm_genres', genreMap); Store.set('tm_epview', epView);
+    }
+    function toast(message) {
+      const node = document.getElementById('toast');
+      node.textContent = message; node.classList.add('show');
+      clearTimeout(toastTimer); toastTimer = setTimeout(() => node.classList.remove('show'), 2200);
+    }
+    function updateFavCount() {
+      const count = document.getElementById('favCount');
+      if (count) count.textContent = FAVS.length;
+    }
+    function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
+    function setBodyLock(locked) { document.body.classList.toggle('locked', !!locked); }
+
+    // File/folder names are normalized into display titles and episode metadata.
+    const YEAR_RE = /\b(19\d{2}|20\d{2})\b/;
+    const JUNK_RE = /\b(1080p|720p|480p|2160p|4k|uhd|web-?dl|webrip|bluray|brrip|dvdrip|hdtv|hdrip|x264|x265|hevc|aac|dts|ac3|hdr|yify|esubs?|multisub|dual audio|bangla|bengali|hindi|tamil|telugu|malayalam|kannada|marathi|urdu|download|watch|online|free|full movie|full|hd|sd|hq|movie|film|series|show|complete|uncut|unrated|extended|remastered|collection)\b/gi;
+    const SE_RES = [
+      /\b[Ss](\d{1,2})\s*[.\-_ ]?\s*[Ee](?:[Pp])?\s*(\d{1,3})\b/,
+      /\b(\d{1,2})x(\d{2,3})\b/,
+      /\bEpisode\s*(\d{1,3})\b/i,
+      /\b[Ee][Pp]\s*(\d{1,3})\b/,
+      /(?<![A-Za-z0-9])[Ee](\d{1,3})\b/,
+      /\b(?:Season|[Ss])\s*(\d{1,2})\b/,
+      /\b(\d{1,2})(?:st|nd|rd|th)\s*Season\b/i
+    ];
+    const SE_TOK = [
+      /\b[Ss]\d{1,2}\s*[.\-_ ]?\s*[Ee][Pp]?\s*\d{1,3}\b/g,
+      /\b\d{1,2}x\d{2,3}\b/g,
+      /\bEpisode\s*\d{1,3}\b/gi,
+      /\b[Ee][Pp]\s*\d{1,3}\b/g,
+      /\bSeason\s*\d{1,2}\b/gi,
+      /\b[Ss]\d{1,2}\b/g,
+      /\b\d{1,2}(?:st|nd|rd|th)\s*Season\b/gi
+    ];
+    function detectSE(name) {
+      let match = name.match(SE_RES[0]); if (match) return { season: +match[1], episode: +match[2] };
+      match = name.match(SE_RES[1]); if (match && +match[1] <= 30) return { season: +match[1], episode: +match[2] };
+      match = name.match(SE_RES[2]); if (match) return { season: null, episode: +match[1] };
+      match = name.match(SE_RES[3]); if (match) return { season: null, episode: +match[1] };
+      match = name.match(SE_RES[4]); if (match) return { season: null, episode: +match[1] };
+      match = name.match(SE_RES[5]); if (match) return { season: +match[1], episode: null };
+      match = name.match(SE_RES[6]); if (match) return { season: +match[1], episode: null };
+      return { season: null, episode: null };
+    }
+    function analyzeName(name, isFolder) {
+      let source = String(name || '').replace(/\.[a-z0-9]{2,5}$/i, '').replace(/[._]+/g, ' ').trim();
+      // Leading catalogue numbers are serials, not part of the TMDB title or release year.
+      const serialMatch = source.match(/^\s*(\d{1,4}(?:\.\d{1,3})?)(?:\s*[-.:)]\s*|\s+)/);
+      const serial = serialMatch ? serialMatch[1] : null;
+      if (serialMatch) source = source.slice(serialMatch[0].length).trim();
+
+      const yearMatch = source.match(/\b(19\d{2}|20\d{2})\b/);
+      const year = yearMatch ? Number(yearMatch[1]) : null;
+      const se = detectSE(source);
+      let display = source;
+      SE_TOK.forEach(regex => { display = display.replace(regex, ' '); });
+      display = display.replace(/\b(19\d{2}|20\d{2})\b/g, ' ');
+      display = display.replace(/\b(1080p|2160p|720p|4k|uhd|bluray|blu ray|web.?dl|webrip|hdr10?|hevc|x264|x265|h264|h265|aac|dts|proper|repack|extended|remastered|mkv|mp4|avi)\b/gi, ' ');
+      display = display.replace(/\[[^\]]*\]|\([^)]*(?:1080|2160|720|bluray|web.?dl|x26[45]|h26[45])[^)]*\)/gi, ' ');
+      display = display.replace(JUNK_RE, ' ').replace(/\s+/g, ' ').replace(/^[- ]+|[- ]+$/g, '').trim();
+      let kind;
+      if (se.episode !== null) kind = 'episode';
+      else if (se.season !== null) kind = isFolder ? 'season' : 'episode';
+      else kind = isFolder ? 'series' : 'movie';
+      return { original: name, serial, display: display || String(name || ''), clean: display || String(name || ''), year, season: se.season, episode: se.episode, seasonLabel: se.season !== null ? 'Season ' + se.season : null, kind, isFolder };
+    }
+    function norm(value) { return String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').replace(/\b(the|a|an)\b/g, ' ').replace(/\s+/g, ' ').trim(); }
+    function dice(a, b) {
+      const A = new Set(norm(a).split(' ').filter(Boolean)), B = new Set(norm(b).split(' ').filter(Boolean));
+      if (!A.size || !B.size) return 0;
+      let intersection = 0; A.forEach(token => { if (B.has(token)) intersection++; });
+      return 2 * intersection / (A.size + B.size);
+    }
+    function placeholder(label, ratio) {
+      const [width, height] = ratio === '2:3' ? [400,600] : [640,360];
+      const safe = esc(String(label || '?').slice(0, 24));
+      const initial = esc(String(label || '?').charAt(0).toUpperCase());
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#263744"/><stop offset="1" stop-color="#0c131b"/></linearGradient></defs><rect width="100%" height="100%" fill="url(#g)"/><circle cx="50%" cy="42%" r="${Math.min(width,height)*.22}" fill="none" stroke="#e32636" stroke-opacity=".35"/><text x="50%" y="48%" text-anchor="middle" font-family="Georgia" font-size="${Math.min(width,height)*.27}" fill="#e32636">${initial}</text><text x="50%" y="73%" text-anchor="middle" font-family="Arial" font-size="${Math.min(width,height)*.055}" fill="#ffffff">${safe}</text></svg>`;
+      return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+    }
+
+    async function tmdbSearchPool(query, type, year) {
+      const key = `pool3:${type}:${norm(query)}:${year || ''}`;
+      if (key in tmdbCache) return tmdbCache[key];
+      const results = [];
+      const grab = async (mediaType, releaseYear) => {
+        try {
+          const yearParam = releaseYear ? (mediaType === 'tv' ? `&first_air_date_year=${releaseYear}` : `&year=${releaseYear}`) : '';
+          const response = await fetch(`https://api.themoviedb.org/3/search/${mediaType}?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(query)}${yearParam}`);
+          if (!response.ok) return;
+          const data = await response.json();
+          if (data.results) results.push(...data.results);
+        } catch (_) {}
+      };
+      if (type === 'tv') { if (year) await grab('tv', year); await grab('tv'); await grab('movie'); }
+      else { if (year) await grab('movie', year); await grab('movie'); await grab('tv'); }
+      const seen = new Set(), unique = [];
+      results.forEach(result => { if (!seen.has(result.id)) { seen.add(result.id); unique.push(result); } });
+      unique.sort((a,b) => (b.popularity || 0) - (a.popularity || 0));
+      tmdbCache[key] = unique.slice(0, 8);
+      return tmdbCache[key];
+    }
+    async function verifyTitle(query, type, year) {
+      const key = `ver4:${type}:${norm(query)}:${year || ''}`;
+      if (key in tmdbCache) return tmdbCache[key];
+      const pool = await tmdbSearchPool(query, type, year);
+      let best = null, bestScore = 0;
+      for (const result of pool) {
+        const releaseYear = +((result.release_date || result.first_air_date || '').slice(0,4) || 0);
+        const candidate = result.title || result.name || '';
+        const similarity = dice(query, candidate);
+        const normalizedQuery = norm(query), normalizedCandidate = norm(candidate);
+        const contains = normalizedQuery && (normalizedCandidate.includes(normalizedQuery) || normalizedQuery.includes(normalizedCandidate));
+        const yearOkay = !year || releaseYear === year;
+        const score = similarity + (contains ? .18 : 0) + (year && releaseYear === year ? .35 : 0);
+        if (yearOkay && (similarity >= .42 || contains) && score > bestScore) {
+          best = result; bestScore = score;
+        }
+      }
+      if (best) tmdbCache[`obj3:${best.id}`] = best;
+      tmdbCache[key] = best;
+      return best;
+    }
+    async function getSeasonPoster(id, season) {
+      const key = `season3:${id}:${season}`;
+      if (key in artCache) return artCache[key];
+      try {
+        const response = await fetch(`https://api.themoviedb.org/3/tv/${id}/season/${season}?api_key=${TMDB_API_KEY}`);
+        const data = await response.json();
+        artCache[key] = data.poster_path ? W500 + data.poster_path : null;
+      } catch (_) { artCache[key] = null; }
+      return artCache[key];
+    }
+    async function getEpisodeStill(id, season, episode) {
+      const key = `still3:${id}:${season}:${episode}`;
+      if (key in artCache) return artCache[key];
+      try {
+        const response = await fetch(`https://api.themoviedb.org/3/tv/${id}/season/${season}/episode/${episode}?api_key=${TMDB_API_KEY}`);
+        const data = await response.json();
+        artCache[key] = data.still_path ? W500 + data.still_path : null;
+      } catch (_) { artCache[key] = null; }
+      return artCache[key];
+    }
+    async function getTmdbDetails(id, mediaType) {
+      const key = `details3:${mediaType}:${id}`;
+      if (tmdbCache[key]) return tmdbCache[key];
+      try {
+        const response = await fetch(`https://api.themoviedb.org/3/${mediaType}/${id}?api_key=${TMDB_API_KEY}`);
+        if (!response.ok) return tmdbCache[`obj3:${id}`] || null;
+        const details = await response.json();
+        tmdbCache[key] = details;
+        return details;
+      } catch (_) { return tmdbCache[`obj3:${id}`] || null; }
+    }
+    async function resolveArt(item) {
+      const key = `art4:${item.kind}|${norm(item.seriesQuery || item.sq || item.clean || item.name)}|${item.year || ''}|${item.season ?? ''}|${item.episode ?? ''}`;
+      if (key in artCache) return artCache[key];
+      const art = { poster: null, backdrop: null, originalBackdrop: null, id: null, title: null, mediaType: item.kind === 'movie' ? 'movie' : 'tv' };
+      const query = item.tmdbQuery || item.seriesQuery || item.sq || item.clean || item.name || '';
+      if (query) {
+        const tvItem = ['episode','season','series'].includes(item.kind);
+        let match = await verifyTitle(query, tvItem ? 'tv' : 'movie', item.year || null);
+        if (!match && item.type === 'folder') {
+          match = await verifyTitle(query, tvItem ? 'movie' : 'tv', item.year || null);
+        }
+        if (match) {
+          art.id = match.id; art.mediaType = tvItem ? 'tv' : 'movie';
+          art.title = match.title || match.name;
+          art.poster = match.poster_path ? W500 + match.poster_path : null;
+          art.backdrop = match.backdrop_path ? W500 + match.backdrop_path : null;
+          art.originalBackdrop = match.backdrop_path ? ORIGINAL + match.backdrop_path : null;
+          if (tvItem && item.season != null) {
+            const seasonPoster = await getSeasonPoster(match.id, item.season);
+            if (seasonPoster) art.poster = seasonPoster;
+            if (item.kind === 'episode' && item.episode != null) {
+              const still = await getEpisodeStill(match.id, item.season, item.episode);
+              if (still) art.backdrop = still;
+            }
+          }
+        }
+      }
+      artCache[key] = art;
+      return art;
+    }
+    async function fetchGenres() {
+      if (genreMap._ok) return;
+      try {
+        for (const type of ['movie','tv']) {
+          const response = await fetch(`https://api.themoviedb.org/3/genre/${type}/list?api_key=${TMDB_API_KEY}`);
+          const data = await response.json();
+          (data.genres || []).forEach(genre => { genreMap[genre.id] = genre.name; });
+        }
+        genreMap._ok = true;
+      } catch (_) {}
+    }
+
+    // Drive folder API and local index.
+    async function getFolder(id, force) {
+      const key = 'folder_' + (id || 'root');
+      const cached = folderCache[key];
+      if (!force && cached && Date.now() - cached.t < 5 * 60 * 1000) return cached.data;
+      const url = id ? `${DRIVE_API_URL}?folderId=${encodeURIComponent(id)}` : DRIVE_API_URL;
+      const response = await fetch(url, { cache: force ? 'no-store' : 'default' });
+      if (!response.ok) throw new Error('Drive API returned HTTP ' + response.status);
+      const json = await response.json();
+      if (json.status !== 'success') throw new Error(json.message || 'Drive API did not return success.');
+      folderCache[key] = { t: Date.now(), data: json };
+      return json;
+    }
+    function indexAdd(list, parent) {
+      const map = new Map(INDEX.map(item => [item.id, item]));
+      list.forEach(item => map.set(item.id, Object.assign({}, map.get(item.id) || {}, item, { parent })));
+      INDEX = Array.from(map.values()).slice(-1200);
+    }
+    function stackFor(id) {
+      const stack = []; let parent = byId(id)?.parent; let guard = 0;
+      while (parent && guard++ < 20) {
+        const entry = byId(parent); if (!entry) break;
+        stack.unshift({ id: parent, clean: entry.clean || entry.name }); parent = entry.parent;
+      }
+      return stack;
+    }
+    function detectCategories(folders) {
+      (folders || []).forEach(folder => {
+        const name = String(folder.name || '').toLowerCase();
+        if (!CATS.movies && /movie|film/.test(name)) CATS.movies = folder.id;
+        if (!CATS.series && /series|\btv\b|anime|show/.test(name)) CATS.series = folder.id;
+        if (!CATS.marvel && /marvel|mcu/.test(name)) CATS.marvel = folder.id;
+      });
+    }
+    function mapFolder(folder, parentId) {
+      const parsed = analyzeName(folder.name, true);
+      const parentItem = parentId ? byId(parentId) : null;
+      const parentTitle = parentItem ? (parentItem.clean || parentItem.display || displayDriveName(parentItem.name)) : '';
+      return {
+        id: folder.id, name: folder.name, clean: parsed.display, type: 'folder',
+        kind: parsed.kind, serial: parsed.serial, year: parsed.year, season: parsed.season,
+        seasonLabel: parsed.seasonLabel,
+        seriesQuery: parsed.season !== null ? parsed.display : (parentItem?.seriesQuery || ''),
+        dateAdded: folder.dateAdded
+      };
+    }
+    function mapVideo(video) {
+      const parsed = analyzeName(video.name, false);
+      return { id: video.id, name: video.name, clean: parsed.display, type: 'video', kind: parsed.kind, serial: parsed.serial, year: parsed.year, season: parsed.season, episode: parsed.episode, seasonLabel: parsed.seasonLabel, sizeMB: video.sizeMB, dateAdded: video.dateAdded };
+    }
+
+    function belongsToRequestedFolder(item, folderId) {
+      const directParent = item.parentId || item.folderId || item.parentFolderId || item.parent_id || null;
+      const parentList = Array.isArray(item.parents) ? item.parents : null;
+      if (directParent) return String(directParent) === String(folderId || '');
+      if (parentList && parentList.length) return String(parentList[0]) === String(folderId || '');
+      const path = item.path || item.folderPath || item.parentPath;
+      if (typeof path === 'string' && path) {
+        const parts = path.split('/').filter(Boolean);
+        const expected = folderId ? String(folderId) : '';
+        if (item.parentId || item.folderId) return String(item.parentId || item.folderId) === expected;
+      }
+      return true; // The endpoint's folderId response is the source of truth when no parent field is supplied.
+    }
+
+    function indexFolderResponse(json, parent) {
+      indexAdd((json.folders || []).map(folder => mapFolder(folder, parent)), parent);
+      indexAdd((json.videos || []).map(mapVideo), parent);
+    }
+
+    async function scanFolderTree(startId = null, options = {}) {
+      const maxFolders = options.maxFolders || 1000;
+      const maxDepth = options.maxDepth || 12;
+      const force = options.force === true;
+      const visited = new Set();
+      const queue = [{ id: startId, depth: 0 }];
+      let scanned = 0;
+      while (queue.length && scanned < maxFolders) {
+        const batch = queue.splice(0, 4);
+        const results = await Promise.all(batch.map(async entry => {
+          const key = entry.id || 'root';
+          if (visited.has(key) || entry.depth > maxDepth) return null;
+          visited.add(key);
+          try {
+            const json = await getFolder(entry.id, force);
+            indexFolderResponse(json, entry.id);
+            return { entry, json };
+          } catch (error) {
+            console.warn('Drive folder scan failed:', key, error);
+            return { entry, json: null };
+          }
+        }));
+        for (const result of results) {
+          if (!result) continue;
+          scanned++;
+          if (!result.json) continue;
+          for (const folder of (result.json.folders || [])) {
+            if (folder.id && !visited.has(folder.id)) queue.push({ id: folder.id, depth: result.entry.depth + 1 });
+          }
+        }
+      }
+      saveAll();
+      return { scanned, remaining: queue.length };
+    }
+
+    function contextTitle() {
+      for (let i = currentStack.length - 1; i >= 0; i--) {
+        const entry = byId(currentStack[i].id); if (entry && entry.clean) return entry.clean;
+      }
+      return currentFolderInfo && currentFolderInfo.display || '';
+    }
+    function folderGlyph() {
+      return `<span class="folder-glyph"><svg viewBox="0 0 64 64"><path d="M5 17a5 5 0 0 1 5-5h16l7 7h21a5 5 0 0 1 5 5v25a5 5 0 0 1-5 5H10a5 5 0 0 1-5-5Z"/><path d="M5 24h54"/></svg></span>`;
+    }
+
+    async function makeCard(item, options = {}) {
+      const poster = options.poster !== false;
+      const art = await resolveArt(item);
+      const isFolder = item.type === 'folder';
+      let inheritedPoster = null;
+      if (!art.poster && item.parent) {
+        let parentId = item.parent, depth = 0;
+        while (parentId && depth++ < 16 && !inheritedPoster) {
+          const parentItem = byId(parentId);
+          if (!parentItem) break;
+          const parentArt = await resolveArt(parentItem);
+          inheritedPoster = parentArt.poster || null;
+          parentId = parentItem.parent;
+        }
+      }
+      const image = poster ? (art.poster || inheritedPoster || placeholder(titleOf(item), '2:3')) : (art.backdrop || art.poster || inheritedPoster || placeholder(titleOf(item), '16:9'));
+      const card = el(`
+        <article class="poster-card ${isFolder ? 'folder-card' : ''}" tabindex="0" role="button" aria-label="${esc(titleOf(item))}">
+          <div class="poster-art ${isFolder ? 'folder-art' : ''}">
+            <img src="${image}" alt="${esc(titleOf(item))}" loading="lazy" onerror="this.onerror=null;this.src='${placeholder(titleOf(item), '2:3')}'">
+            ${isFolder ? `<span class="folder-count">${esc(item.kind === 'season' ? 'SEASON' : 'COLLECTION')}</span>` : ''}
+            <div class="card-topline"><span class="card-tag">${isFolder ? (item.kind === 'season' ? 'Season' : 'Folder') : esc(item.kind || 'Movie')}</span>${item.serial != null ? `<span class="card-year">#${item.serial}</span>` : item.year ? `<span class="card-year">${item.year}</span>` : ''}</div>
+            <div class="card-copy"><span class="card-title">${esc(titleOf(item))}</span><div class="card-meta" data-meta></div></div>
+            <div class="card-hover-details"><div class="hover-title">${esc(titleOf(item))}</div><div class="hover-meta" data-hover-meta>${esc(item.kind || 'Title').toUpperCase()}</div><div class="hover-overview" data-hover-overview>${isFolder ? 'Open this collection to browse its movies, seasons and subfolders.' : ' '}</div></div>
+            <div class="card-actions">
+              <button class="round-action play" data-action="play" aria-label="Play or open"><svg viewBox="0 0 24 24"><path d="m8 5 11 7-11 7Z" fill="currentColor" stroke="none"></path></svg></button>
+              <button class="round-action" data-action="fav" data-fav="${esc(item.id)}" aria-label="Add to My List"><svg viewBox="0 0 24 24"><path d="M12 20s-8-5.4-8-11a4.5 4.5 0 0 1 8-2.8A4.5 4.5 0 0 1 20 9c0 5.6-8 11-8 11Z"></path></svg></button>
+            </div>
+          </div>
+        </article>`);
+      const favButton = card.querySelector('[data-action="fav"]');
+      if (isFav(item.id)) { favButton.classList.add('saved'); favButton.innerHTML = '✓'; }
+      card.querySelector('[data-action="play"]').addEventListener('click', event => {
+        event.stopPropagation(); isFolder ? go('#/browse/' + encodeURIComponent(item.id)) : openTheater(item.id, item.name);
+      });
+      favButton.addEventListener('click', event => { event.stopPropagation(); toggleFav(item); favButton.classList.toggle('saved', isFav(item.id)); favButton.innerHTML = isFav(item.id) ? '✓' : '<svg viewBox="0 0 24 24"><path d="M12 20s-8-5.4-8-11a4.5 4.5 0 0 1 8-2.8A4.5 4.5 0 0 1 20 9c0 5.6-8 11-8 11Z"></path></svg>'; });
+      card.addEventListener('click', () => isFolder ? go('#/browse/' + encodeURIComponent(item.id)) : openTheater(item.id, item.name));
+      card.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); isFolder ? go('#/browse/' + encodeURIComponent(item.id)) : openTheater(item.id, item.name); } });
+      if (art.id) {
+        const match = tmdbCache[`obj3:${art.id}`];
+        const details = match ? (tmdbCache[`details3:${art.mediaType}:${art.id}`] || match) : null;
+        const hoverMeta = card.querySelector('[data-hover-meta]');
+        const hoverOverview = card.querySelector('[data-hover-overview]');
+        if (details) {
+          const hoverYear = (details.release_date || details.first_air_date || '').slice(0,4);
+          hoverMeta.textContent = [item.serial != null ? '#' + item.serial : '', hoverYear, details.vote_average ? '★ ' + Number(details.vote_average).toFixed(1) : '', item.kind || ''].filter(Boolean).join(' · ');
+          if (details.overview) hoverOverview.textContent = details.overview;
+        }
+        const meta = card.querySelector('[data-meta]');
+        const bits = [];
+        if (match && match.vote_average) bits.push(`<span class="rating">★ ${Number(match.vote_average).toFixed(1)}</span>`);
+        const year = match ? (match.release_date || match.first_air_date || '').slice(0,4) : item.year;
+        if (year) bits.push(`<span>${year}</span>`);
+        if (match && match.genre_ids && genreMap[match.genre_ids[0]]) bits.push(`<span>${esc(genreMap[match.genre_ids[0]])}</span>`);
+        meta.innerHTML = bits.join('<span>·</span>');
+      }
+      return card;
+    }
+
+    function addSection(container, kicker, title, subtitle, actionText, actionHash, gridId, wide) {
+      const section = el(`<section class="section"><div class="section-head"><div><span class="section-kicker">${esc(kicker)}</span><h2 class="section-title">${esc(title)}</h2>${subtitle ? `<p class="section-sub">${esc(subtitle)}</p>` : ''}</div>${actionText ? `<button class="text-link" data-go="${esc(actionHash)}">${esc(actionText)} <svg viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"></path></svg></button>` : ''}</div><div class="carousel-track ${wide ? 'wide' : ''}" id="${gridId}"></div></section>`);
+      if (actionText) section.querySelector('[data-go]').addEventListener('click', () => go(actionHash));
+      container.appendChild(section);
+      return section.querySelector('.carousel-track');
+    }
+    function emptyState(title, message, className = '') {
+      return `<div class="empty-state ${className}"><div><strong>${esc(title)}</strong><p>${esc(message)}</p></div></div>`;
+    }
+    function banner(pageTitle, description, count, kicker = 'YOUR COLLECTION') {
+      return `<section class="page-banner"><div class="content-wrap banner-inner"><div><span class="eyebrow">${esc(kicker)}</span><h1 class="page-title">${esc(pageTitle)}</h1><p class="page-description">${esc(description)}</p></div>${count != null ? `<span class="banner-count">${esc(count)}</span>` : ''}</div></section>`;
+    }
+    function updateNav(page) {
+      document.querySelectorAll('[data-page]').forEach(link => link.classList.toggle('active', link.dataset.page === page));
+    }
+
+    async function renderHome() {
+      const main = document.getElementById('main');
+      main.innerHTML = `<div class="home-page page-enter">
+        <section class="home-cinema cinematic-poster-hero">
+          
+          
+          <div class="poster-hero-caption">
+            <span class="hero-eyebrow"><i></i> YOUR PERSONAL CINEMA</span>
+            <h1>T <em>MOVIES</em></h1>
+            <p>A universe of stories. One place to watch them.</p>
+            <a class="home-cta" href="#/marvel">ENTER THE COLLECTION <span>↗</span></a>
+          </div>
+          <div class="hero-frame-mark">T / 001 <span>THE SHOW STARTS HERE</span></div>
+        </section>
+<div class="content-wrap home-collections">
+          <section class="home-category marvel-category">
+            <div class="category-heading"><div><span class="category-index">01 / UNIVERSE</span><h2>Marvel</h2><p>Heroes, legends and the multiverse.</p></div><a href="#/marvel" class="category-link">VIEW COLLECTION <span>↗</span></a></div>
+            <div class="home-carousel"><button class="carousel-arrow prev" type="button" aria-label="Scroll Marvel titles left" data-target="homeMarvel">‹</button><div class="home-carousel-viewport"><div class="card-grid home-carousel-track" id="homeMarvel"><div class="load-state"><div><strong>Loading…</strong></div></div></div></div><button class="carousel-arrow next" type="button" aria-label="Scroll Marvel titles right" data-target="homeMarvel">›</button></div>
+          </section>
+          <section class="home-category library-category">
+            <div class="category-heading"><div><span class="category-index">02 / ALL TITLES</span><h2>Library</h2><p>Every story in your collection.</p></div></div>
+            <div class="home-carousel"><button class="carousel-arrow prev" type="button" aria-label="Scroll library left" data-target="homeLibrary">‹</button><div class="home-carousel-viewport"><div class="card-grid home-carousel-track" id="homeLibrary"><div class="load-state"><div><strong>Loading…</strong></div></div></div></div><button class="carousel-arrow next" type="button" aria-label="Scroll library right" data-target="homeLibrary">›</button></div>
+          </section>
+        </div>
+      </div>`;
+      let root;
+      try { root = await getFolder(null); }
+      catch (_) {
+        document.getElementById('homeMarvel').innerHTML = emptyState('Collection unavailable', 'Please try again shortly.');
+        document.getElementById('homeLibrary').innerHTML = '';
+        return;
+      }
+      detectCategories(root.folders || []);
+      indexFolderResponse(root, null);
+      const rootFolders = [...(root.folders || [])].sort((a,b) => nat(a.name,b.name)).map(folder => Object.assign(mapFolder(folder, null), { parent: null }));
+      const rootVideos = [...(root.videos || [])].sort((a,b) => nat(a.name,b.name)).map(video => Object.assign(mapVideo(video), { parent: null }));
+      const rootItems = [...rootFolders, ...rootVideos].sort((a,b) => nat(a.name,b.name));
+      const marvelGrid = document.getElementById('homeMarvel');
+      const libraryGrid = document.getElementById('homeLibrary');
+      marvelGrid.innerHTML = '';
+      libraryGrid.innerHTML = '';
+      let marvelItems = [];
+      if (CATS.marvel) {
+        try {
+          const marvelData = await getFolder(CATS.marvel);
+          indexFolderResponse(marvelData, CATS.marvel);
+          marvelItems = [
+            ...(marvelData.folders || []).map(folder => Object.assign(mapFolder(folder, CATS.marvel), { parent: CATS.marvel })),
+            ...(marvelData.videos || []).map(video => Object.assign(mapVideo(video), { parent: CATS.marvel }))
+          ].sort((a,b) => nat(a.name,b.name));
+        } catch (_) {}
+      }
+      // The Marvel root itself is a container, not a card in the Library grid.
+      const libraryItems = rootItems.filter(item => !CATS.marvel || item.id !== CATS.marvel);
+      for (const item of marvelItems) marvelGrid.appendChild(await makeCard(item));
+      for (const item of libraryItems) libraryGrid.appendChild(await makeCard(item));
+      if (!marvelItems.length) marvelGrid.innerHTML = emptyState('Marvel collection', 'No titles were returned from the Marvel folder.');
+      if (!libraryItems.length) libraryGrid.innerHTML = emptyState('Your library is empty', 'Add titles to see them here.');
+      document.querySelectorAll('.carousel-arrow').forEach(button => {
+        button.addEventListener('click', () => {
+          const track = document.getElementById(button.dataset.target);
+          if (!track) return;
+          const direction = button.classList.contains('next') ? 1 : -1;
+          track.scrollBy({ left: direction * Math.max(300, track.clientWidth * .82), behavior: 'smooth' });
+        });
+      });
+      // Gentle automatic movement; pauses while hovered, focused, or the tab is hidden.
+      document.querySelectorAll('.home-carousel-track').forEach(track => {
+        let timer = setInterval(() => {
+          if (document.hidden || track.matches(':hover') || track.contains(document.activeElement)) return;
+          const max = track.scrollWidth - track.clientWidth;
+          if (max < 10) return;
+          if (track.scrollLeft >= max - 8) track.scrollTo({ left: 0, behavior: 'smooth' });
+          else track.scrollBy({ left: Math.max(240, track.clientWidth * .55), behavior: 'smooth' });
+        }, 6500);
+      });
+      saveAll();
+    }
+
+    const MARVEL_RE = /\b(marvel|avengers|iron man|captain america|thor|hulk|guardians of the galaxy|spider.?man|doctor strange|black panther|ant.?man|captain marvel|deadpool|fantastic four|x.?men|daredevil|loki|wandavision|moon knight|hawkeye|echo|ms marvel|she.?hulk|winter soldier|falcon|eternals|shang.?chi|venom|morbius|punisher)\b/i;
+    async function renderMarvel() {
+      const main = document.getElementById('main');
+      main.innerHTML = `<div class="marvel-page page-enter"><section class="marvel-cover"><div class="marvel-cover-glow"></div><div class="content-wrap marvel-cover-copy"><span class="marvel-kicker">T MOVIES / SPECIAL COLLECTION</span><h1>MARVEL<br><i>UNIVERSE</i></h1><p>One universe. Infinite stories.</p></div><div class="marvel-cover-index">01 — 616</div></section><div class="content-wrap marvel-content"><div class="marvel-section-head"><div><span>THE COLLECTION</span><h2>All titles</h2></div><div class="marvel-line"></div></div><div class="card-grid" id="marvelGrid"></div></div></div>`;
+      let items = [];
+      if (CATS.marvel) {
+        try {
+          const data = await getFolder(CATS.marvel);
+          indexFolderResponse(data, CATS.marvel);
+          items = [
+            ...(data.folders || []).map(folder => Object.assign(mapFolder(folder, CATS.marvel), { parent: CATS.marvel })),
+            ...(data.videos || []).map(video => Object.assign(mapVideo(video), { parent: CATS.marvel }))
+          ];
+        } catch (_) {}
+      }
+      if (!items.length) {
+        const root = await getFolder(null).catch(() => ({ folders: [], videos: [] }));
+        items = [
+          ...(root.folders || []).map(folder => Object.assign(mapFolder(folder, null), { parent: null })),
+          ...(root.videos || []).map(video => Object.assign(mapVideo(video), { parent: null }))
+        ].filter(item => MARVEL_RE.test(titleOf(item)) || MARVEL_RE.test(item.name || ''));
+      }
+      const grid = document.getElementById('marvelGrid');
+      if (!items.length) { grid.outerHTML = emptyState('No Marvel titles yet', 'Marvel titles will appear here when available in the collection.'); return; }
+      for (const item of items.sort((a,b) => nat(a.name,b.name))) grid.appendChild(await makeCard(item));
+    }
+
+    async function renderWishlist() {
+      const main = document.getElementById('main');
+      main.innerHTML = `<div class="page-enter mylist-page">
+        <section class="mylist-cover"><div class="mylist-cover-art"></div><div class="content-wrap mylist-cover-inner">
+          <span class="mylist-kicker">T / PERSONAL COLLECTION</span>
+          <h1>MY<br><em>LIST.</em></h1>
+          <p>Your next movie night starts here.</p>
+          <span class="mylist-total">${FAVS.length.toString().padStart(2,'0')} <small>SAVED TITLES</small></span>
+        </div></section>
+        <div class="content-wrap mylist-content">
+          <div class="mylist-heading"><div><span>YOUR SELECTION</span><h2>Saved titles</h2></div>${FAVS.length ? '<button class="refresh-link" id="clearList">Clear list</button>' : ''}</div>
+          <div class="card-grid" id="wishlistGrid"></div>
+        </div>
+      </div>`;
+      const grid = document.getElementById('wishlistGrid');
+      if (!FAVS.length) { grid.outerHTML = emptyState('Nothing saved yet', 'Select the heart on a title to add it to your list.', 'mylist-empty'); return; }
+      document.getElementById('clearList').addEventListener('click', () => { FAVS = []; saveAll(); updateFavCount(); renderWishlist(); toast('My List cleared'); });
+      for (const favorite of FAVS) {
+        const indexed = byId(favorite.id);
+        const item = indexed || Object.assign({ id: favorite.id, name: favorite.clean || favorite.id, clean: favorite.clean || favorite.id, type: favorite.kind === 'series' || favorite.kind === 'season' ? 'folder' : 'video' }, analyzeName(favorite.clean || '', favorite.kind === 'series' || favorite.kind === 'season'));
+        item.kind = favorite.kind || item.kind;
+        grid.appendChild(await makeCard(item));
+      }
+    }
+
+    async function renderBrowse(force) {
+      const main = document.getElementById('main');
+      main.innerHTML = `<div class="page-enter"><div class="content-wrap collection-area"><div class="crumb" id="crumb"></div><div class="browse-heading"><div><h1 id="folderTitle">Loading folder…</h1><p id="folderMeta"></p></div></div><div id="browseFolders"></div><div id="browseMovies"></div><div id="browseEpisodes"></div></div></div>`;
+      let json;
+      try { json = await getFolder(currentFolderId, force === true); }
+      catch (error) { main.querySelector('.collection-area').innerHTML = emptyState('Folder unavailable', 'Please try again in a moment.'); return; }
+      currentFolderInfo = analyzeName((json.currentFolder && json.currentFolder.name) || 'Collection', true);
+      indexFolderResponse(json, currentFolderId);
+      const crumb = document.getElementById('crumb');
+      const home = el('<button>Home</button>'); home.addEventListener('click', () => go('#/')); crumb.appendChild(home);
+      currentStack.forEach(entry => {
+        crumb.appendChild(el('<span class="separator">/</span>'));
+        const button = el(`<button>${esc(displayDriveName((byId(entry.id) || {}).name || entry.clean || 'Folder'))}</button>`);
+        button.addEventListener('click', () => go('#/browse/' + encodeURIComponent(entry.id)));
+        crumb.appendChild(button);
+      });
+      crumb.appendChild(el('<span class="separator">/</span>'));
+      crumb.appendChild(el(`<span class="current">${esc(displayDriveName((json.currentFolder && json.currentFolder.name) || currentFolderInfo.display || 'Collection'))}</span>`));
+      document.getElementById('folderTitle').textContent = displayDriveName((json.currentFolder && json.currentFolder.name) || currentFolderInfo.display || 'Collection');
+      document.getElementById('folderMeta').textContent = `${(json.folders || []).length} folders · ${(json.videos || []).length} files`;
+
+      const folders = [...(json.folders || [])].filter(folder => belongsToRequestedFolder(folder, currentFolderId)).sort((a,b) => nat(a.name,b.name));
+      const videos = [...(json.videos || [])].filter(video => belongsToRequestedFolder(video, currentFolderId)).sort((a,b) => nat(a.name,b.name)).map(video => Object.assign(mapVideo(video), { parent: currentFolderId }));
+      const inSeason = currentFolderInfo.kind === 'season';
+      videos.forEach(video => {
+        if (inSeason && video.kind === 'movie') video.kind = 'episode';
+        video.sq = video.clean || contextTitle();
+      });
+
+      // Each folder page displays only its own immediate children: subfolders and files.
+      if (folders.length) {
+        const grid = addSection(document.getElementById('browseFolders'), '', 'Folders', '', null, null, 'subfolderGrid');
+        for (const folder of folders) {
+          const indexedFolder = byId(folder.id) || mapFolder(folder, currentFolderId);
+          grid.appendChild(await makeCard(indexedFolder));
+        }
+      }
+
+      const movies = videos.filter(video => video.kind === 'movie');
+      currentEps = videos.filter(video => video.kind !== 'movie');
+      if (movies.length) {
+        const grid = addSection(document.getElementById('browseMovies'), '', 'Movies & Videos', '', null, null, 'folderMovieGrid');
+        for (const movie of movies) grid.appendChild(await makeCard(movie));
+      }
+      if (currentEps.length) {
+        const host = document.getElementById('browseEpisodes');
+        host.innerHTML = `<section class="section"><div class="section-head"><div><h2 class="section-title">Episodes & Videos</h2></div><div class="view-toggle"><button data-view="list" class="${epView === 'list' ? 'active' : ''}">List</button><button data-view="grid" class="${epView === 'grid' ? 'active' : ''}">Grid</button></div></div><div id="episodeArea"></div></section>`;
+        host.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => { epView = button.dataset.view; saveAll(); host.querySelectorAll('[data-view]').forEach(item => item.classList.toggle('active', item === button)); renderEpisodes(); }));
+        await renderEpisodes();
+      }
+      if (!folders.length && !videos.length) {
+        document.getElementById('browseMovies').innerHTML = emptyState('This folder is empty', 'There are no subfolders or video files in this Drive folder.');
+      }
+
+    }
+    async function renderEpisodes() {
+      const area = document.getElementById('episodeArea'); if (!area) return;
+      area.innerHTML = '';
+      if (epView === 'grid') {
+        const grid = el('<div class="card-grid"></div>');
+        for (const episode of currentEps) grid.appendChild(await makeCard(episode));
+        area.appendChild(grid);
+        return;
+      }
+      const list = el('<div class="episode-list"></div>');
+      for (let index = 0; index < currentEps.length; index++) {
+        const episode = currentEps[index], art = await resolveArt(episode);
+        let inherited = null; let parentId = episode.parent; let depth = 0; while (parentId && depth++ < 16 && !inherited) { const parentItem = byId(parentId); if (!parentItem) break; const parentArt = await resolveArt(parentItem); inherited = parentArt.poster || null; parentId = parentItem.parent; }
+        const row = el(`<article class="episode-row"><div class="episode-number">${episode.episode != null ? episode.episode : index + 1}</div><div class="episode-thumb"><img src="${art.backdrop || art.poster || inherited || placeholder(titleOf(episode),'16:9')}" alt="" loading="lazy"></div><div><div class="episode-name">${esc(titleOf(episode))}</div><div class="episode-detail">${esc(episode.seasonLabel ? episode.seasonLabel + ' · ' : '')}${episode.year || 'Episode'}${episode.sizeMB ? ' · ' + episode.sizeMB + ' MB' : ''}</div></div><div class="episode-size">▶ PLAY</div></article>`);
+        row.addEventListener('click', () => openTheater(episode.id, episode.name));
+        list.appendChild(row);
+      }
+      area.appendChild(list);
+    }
+
+    function toggleFav(item) {
+      const index = FAVS.findIndex(favorite => favorite.id === item.id);
+      if (index >= 0) { FAVS.splice(index, 1); toast('Removed from My List'); }
+      else { FAVS.push({ id: item.id, clean: titleOf(item), kind: item.kind }); toast('Added to My List'); }
+      updateFavCount(); saveAll();
+      document.querySelectorAll(`[data-fav="${CSS.escape(String(item.id))}"]`).forEach(button => {
+        button.textContent = isFav(item.id) ? '✓' : '＋';
+        button.classList.toggle('saved', isFav(item.id));
+      });
+    }
+
+
+    function openSearch() {}
+
+    function openTheater(id, name) {
+      const parsed = analyzeName(name || '', false);
+      HISTORY = [{ id, name: name || '', clean: parsed.display, kind: parsed.kind, type: 'video', t: Date.now() }].concat(HISTORY.filter(item => item.id !== id)).slice(0, 12);
+      saveAll();
+      document.getElementById('theaterTitle').textContent = 'NOW PLAYING · ' + (name || 'T MOVIES');
+      document.getElementById('player').src = `https://drive.google.com/file/d/${encodeURIComponent(id)}/preview`;
+      document.getElementById('theater').classList.add('open'); setBodyLock(true);
+    }
+    function closeTheater() {
+      document.getElementById('theater').classList.remove('open');
+      document.getElementById('player').src = '';
+      setBodyLock(false);
+    }
+    async function refreshLibrary() {
+      folderCache = {}; saveAll(); toast('Refreshing Drive library…');
+      if (!location.hash || location.hash === '#/') await renderHome();
+      else route();
+    }
+    function fixPosters() { artCache = {}; tmdbCache = {}; saveAll(); toast('Artwork cache cleared'); route(); }
+
+    async function route() {
+      const raw = (location.hash || '#/').slice(2);
+      const parts = raw.split('/');
+      const page = parts[0] || '';
+      const param = parts.slice(1).map(part => decodeURIComponent(part)).join('/');
+      document.getElementById('mobileNav').classList.remove('open');
+      updateNav(page);
+      const main = document.getElementById('main');
+      main.innerHTML = '';
+      if (page === 'browse') {
+        currentFolderId = param || null;
+        currentStack = param ? stackFor(param) : [];
+        await renderBrowse();
+      } else if (page === 'movies') await renderMovies();
+      else if (page === 'series') await renderSeries();
+      else if (page === 'marvel') await renderMarvel();
+      else if (page === 'wishlist') await renderWishlist();
+      else await renderHome();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    document.getElementById('theaterClose').addEventListener('click', closeTheater);
+    document.getElementById('menuToggle').addEventListener('click', () => document.getElementById('mobileNav').classList.toggle('open'));
+    document.getElementById('mobileNav').querySelectorAll('a').forEach(link => link.addEventListener('click', () => document.getElementById('mobileNav').classList.remove('open')));
+    window.addEventListener('scroll', () => document.getElementById('topbar').classList.toggle('scrolled', window.scrollY > 30), { passive: true });
+    window.addEventListener('hashchange', route);
+    window.addEventListener('beforeunload', saveAll);
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape') closeTheater();
+    });
+    updateFavCount();
+    route();
+    let autoRefreshBusy = false;
+    setInterval(async () => {
+      if (document.hidden || autoRefreshBusy) return;
+      const hash = location.hash || '#/';
+      if (hash !== '#/' && !hash.startsWith('#/browse/')) return;
+      autoRefreshBusy = true;
+      try {
+        const folderId = hash.startsWith('#/browse/') ? decodeURIComponent(hash.split('/').slice(2).join('/')) : null;
+        delete folderCache['folder_' + (folderId || 'root')];
+        if (hash === '#/') await renderHome();
+        else if (hash === location.hash) await renderBrowse(true);
+      } catch (_) {} finally { autoRefreshBusy = false; }
+    }, 300000);
+  </script>
+</body>
+</html>
